@@ -1,0 +1,381 @@
+#!/bin/bash
+# CUSTOMCOMMAND-WIFI
+# Mostramos en el panel de lxqt un icono de intensidad de señal que sólo
+# cambiaremos cuando sea necesario.
+
+
+######################## CARGA LIBRERÍA ########################################
+# Lo primero, carga el fichero utils.bash, que está en cualquier directorio
+# XDG_DATA (o si no, se mira en los predefinidos) y si no, muestra un error.
+# Aún ni siquiera sabemos si es bash o qué versión
+for d in $( printf '%s\n' "${XDG_DATA_HOME:-${HOME}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" | tr ':' '\n' ) ; do
+  [ -r "${d}/customcommand/utils.bash" ] && . "${d}/customcommand/utils.bash" && d=loaded && break 
+done
+if [ loaded != "$d" ] ; then
+  printf '%s\n' 'Error cargando utils.bash' >&2
+  printf '%s\n' 'icon:ZGlhbG9nLWVycm9yLXN5bWJvbGlj text:RXJyb3I= tooltip:RXJyb3IgY2FyZ2FuZG8gdXRpbHMuYmFzaA=='
+  exit 1
+fi
+unset -v d
+# Si se ha llegado hasta aquí, ya sabemos que tenemos al menos BASH 5.3, todos
+# los utils cargados y está establecida la variable XDG_RUNTIME_DIR
+
+
+##################### ALGUNAS VARIABLES GLOBALES ###############################
+# La mayoría solo serán usadas en unas pocas funciones interdependientes, pero
+# se ponen globales para que no molesten en otro sitio.
+readonly com=${0##*/}
+readonly pipe="${XDG_RUNTIME_DIR}/${com}.pipe"
+readonly conf="${XDG_CONFIG_HOME:-${HOME}/.config}/${com}"
+readonly dependencias=( iw qarma notify-send tr rm ping )
+readonly errores_qarma="¿Está el widget $com en ejecución? Busca $pipe en lslocks"
+borrar_pipe(){ exec 3>&- ; rm -f -- "$pipe" >/dev/null 2>&1 ; } # Se establece el trap tras el lock
+declare -A iconos=( [none]='network-wireless-signal-none-symbolic'           [none-limited]='network-wireless-0-limited-symbolic'
+                    [weak]='network-wireless-signal-weak-symbolic'           [weak-limited]='network-wireless-40-limited-symbolic'
+                    [ok]='network-wireless-signal-ok-symbolic'               [ok-limited]='network-wireless-60-limited-symbolic'
+                    [good]='network-wireless-signal-good-symbolic'           [good-limited]='network-wireless-80-limited-symbolic'
+                    [excellent]='network-wireless-signal-excellent-symbolic' [excellent-limited]='network-wireless-100-limited-symbolic'
+                    [disconnected]='network-wireless-disconnected-symbolic'  [airplane]='airplane-mode-symbolic' )
+declare -A totales_down totales_up
+
+
+################### MAIN #######################################################
+# Bucle principal del programa. Se espera a tener consultas o a medir el estado
+# de la red
+main(){
+  # Primero creamos el fifo
+  [[ -e $pipe ]] || mkfifo "$pipe" || die "Error creando pipe ($LINENO)"
+  [[ -p $pipe ]] || { rm "$pipe" && mkfifo "$pipe" ; } || die "Error creando pipe ($LINENO)"
+  # Ya tenemos el fifo. Ahora lo abrimos en modo RW y establecemos el lock.
+  exec 3<>"$pipe" || die "Error abriendo pipe ($LINENO)"
+  flock -n 3 || die "Error estableciendo lock ($LINENO). ¿Está el widget ejecutándose?"
+  # Ya somos servidor. Podemos establecer el trap
+  trap borrar_pipe EXIT
+  
+  # Ya podemos declarar todas las variables que vamos a usar durante la
+  # ejecución del programa
+  local -i l_status=-1 status=-1 l_grx l_gtx tics=0 freq=0 signal=0 srx_speed=0 stx_speed=0 force=0 t10 t30 espera=0
+  local l_ssid='' ssid='' l_signal_symbol='' signal_symbol='' l_text='' text='' grx gtx l_tooltip='' tooltip=''
+  readonly dev=/proc/net/dev
+  declare -A alias_ssid alias_down alias_up iconos_64
+  declare -A trad=( [none]='Apenas' [weak]='Pobre' [ok]='Aceptable' [good]='Buena' [excellent]='Excelente' )
+  declare -a barras=( ' ' ▁ ▂ ▃ ▄ ▅ ▆ ▇ █ )
+  generar_array_iconos_y_cargar_alias
+  
+  while true; do # A partir de aquí leemos de la tubería buscando órdenes
+    if read -r -t "$espera" -u 3 orden ; then
+      if [[ $orden = s ]] ; then (( op_s = !op_s )) ; force=1
+      elif [[ $orden = b ]] ; then (( op_b = !op_b )) ; force=1
+      elif [[ $orden = t ]] ; then mostrar_transferido
+      else qarma --error --title="$com" --text="No se reconoce el comando $orden" &
+      fi
+    else
+      if (( espera == 1 )) ; then
+        actualiza_
+      else (( espera == 10 ))
+      
+      ## Precalculamos los módulos
+      (( t10 = !( tics % 10 ), t30 = !(tics % 30) ))
+      ## Cada segundo se cambian los datos enviados y recibidos si está activa -b
+      ## Si no, cada 10 segundos
+      (( op_b || t10 )) && datos_enviados_recibidos
+      ## Cada diez segundos se cambia el estado de IW
+      (( t10 )) && datos_iw
+      ## Cada 30 se comprueba que no esté limitada, salvo que esté ya limitada,
+      ## que entonces será cada diez
+      (( ( status == 0 ) && ( t30 || ( l_status == 3 && t10 ) ) )) && comprueba_conectividad
+      ## Se actualiza el widget
+      (( force || op_b || t10 )) && actualizar_widget
+      ## Muestra notificaciones
+      (( t10 )) && notificaciones
+      
+      (( ( op_b || t10 ) && ( status == 0 || status == 3 ) )) \
+        && (( totales_down[$ssid]+=grx-${l_grx:-$grx} , totales_up[$ssid]+=gtx-${l_gtx:-$gtx} ))
+      
+      (( tics++ ))
+
+      l_status=$status ; l_grx=$grx l_gtx=$gtx
+      l_ssid=$ssid ; force=0 ; espera=1
+    fi
+  done
+}
+
+
+############################ MOSTRAR DATOS TRASNFERIDOS POR SSID ###############
+mostrar_transferido(){
+  local i s=''
+  local -i u d
+  # Haremos lo siguiente: Recorreremos el fichero buscando y guardando cuántas SSID
+  # hay, y haremos un _grand total_ de datos por ssid. 
+  for i in "${!totales_down[@]}" ; do
+    (( d=totales_down[$i] , u=totales_up[$i] ))
+    s+="Total ${alias_ssid[$i]:-$i}: ${ convert_b_to_h "$((d+u))" ; } (${ convert_b_to_h "$d" ; }↓ ${ convert_b_to_h "$u" ; }↑)<br />"
+  done
+  if [[ -z $s ]] ; then
+    qarma --info --title="$com" --text="Todavía no hay datos transferidos" &
+  else
+    qarma --info --title="$com" --text="${s:0:-6}" &
+  fi
+}
+
+
+################# ACTUALIZAR WIDGET ############################################
+actualizar_widget(){
+  local text_ssid='' text_bars='' show_text show_icon show_tooltip
+  (( op_s && ( status == 0 || status == 3 ) )) && text_ssid=${alias_ssid[$ssid]:-$ssid}
+  if (( op_b && ( status == 0 || status == 3 ) )) ; then # Esto en teoría se ejecuta cada poco más de un segundo
+    text_bars="${ calcula_barras "$(( grx - ${l_grx:-$grx} ))" "$(( gtx - ${l_gtx:-$gtx} ))" ; }"
+  fi
+  if [[ -n $text_ssid && -n $text_bars ]] ; then
+    printf -v text '%s | %s' "$text_ssid" "$text_bars"
+  elif [[ -n $text_ssid || -n $text_bars ]] ; then
+    printf -v text '%s' "$text_ssid" "$text_bars"
+  else
+    text=''
+  fi
+  if (( status == 0 || status == 3 )) ; then
+    if [[ -n ${alias_ssid[$ssid]} ]] ; then
+      tooltip="Conectado a ${alias_ssid[$ssid]}<br />SSID: $ssid<br />"
+    else
+      tooltip="Conectado a $ssid<br />"
+    fi
+  (( status == 3 )) && tooltip+='Conectividad limitada<br />'
+  tooltip+="Frecuencia: $freq (Ch: ${ freq_to_channel $freq ; })<br />Señal: $signal dBm (${trad[${signal_symbol%-*}]})<br />V. max: ${srx_speed}Mbps↓ ${stx_speed}Mbps↑"
+  elif (( status == 1 )) ; then tooltip='Desconectado'
+  elif (( status == 2 )) ; then tooltip='Modo avión'
+  fi
+  # Mostraremos los resultados
+  if [[ $signal_symbol != "$l_signal_symbol" ]]
+  then l_signal_symbol=$signal_symbol ; show_icon=${iconos_64[$signal_symbol]}
+  else show_icon=noicon
+  fi
+  if [[ $text != "$l_text" ]]
+  then l_text=$text ; show_text=$text
+  else show_text=notext
+  fi
+  if [[ $tooltip != "$l_tooltip" ]]
+  then l_tooltip=$tooltip ; show_tooltip=$tooltip
+  else show_tooltip=notooltip
+  fi
+  cambia_widget "$show_text" "$show_icon" "$show_tooltip"
+}
+
+
+################# GENERAR_ARRAY_ICONOS #########################################
+# Si el script va a ejecutarse como un servidor, tendremos que generar los
+# arrays con los base64
+# Además, ya que leemos el fichero de configuración, cargaremos los posibles
+# alias. Se considera alias todo lo que no sea icono.
+generar_array_iconos_y_cargar_alias(){
+  local i nombre datos alias down up
+
+  [[ -r $conf ]] && while IFS='=' read -r nombre datos ; do
+    for i in "${!iconos[@]}" ; do
+      if [[ $nombre == "$i" ]] ; then iconos[$i]=$datos ; break 2 ; fi
+    done # Si salimos de este bucle, trataremos la linea como si fuese un alias
+    IFS=',' read -r alias down up <<< "$datos"
+    if [[ -n $alias ]] ; then alias_ssid[$nombre]=$alias ; fi
+    if [[ -n $down && $down =~ ^[0-9]+$ ]] ; then 
+      alias_down[$nombre]=$down
+      if [[ -n $up && $up =~ ^[0-9]+$ ]] ; then alias_up[$nombre]=$up ; fi
+    fi
+  done < "$conf"
+  for i in "${!iconos[@]}" ; do
+    iconos_64[$i]="${ printf '%s' "${iconos[$i]}" | base64 -w 0 ; }"
+  done
+}
+
+
+################# MUESTRA EL USO Y LAS DEPENDENCIAS ############################
+# Muestra una ayuda y devuelve true
+uso(){
+  local i
+  local -i fd ret
+  if [[ ${1:-0} = 0 ]] ; then fd=1 ; ret=0 ; else fd=2 ; ret=1 ; fi
+  
+  printf 'Uso: %s [-b|-s] interface\n     %s {-c comado|-h}
+\n Genera una salida apta para el customcommand del panel lxqt con el estado e
+ intensidad de la señal wifi, y opcionalmente, muestra barras de velocidad y el
+ nombre del SSID.
+\n Además muestra avisos cuando el estado de la conexión cambia (se conecta,
+ desconecta, cambia de red o pierde la conectividad con el exterior).
+\n Los valores de datos descargados durante la sesión se pueden visualizar
+ agregados por punto de acceso.
+\n Se puede guardar un pequeño archivo de configuración de la forma:
+\n     alias=ssid[:vmax_download:[vmax_upload]]
+\n Siendo vmax la velocidad teórica de la conexión al exterior en mbps, de forma
+ que las barras y gráficas tengan un límite superior fijo. Además se mostrará el
+ alias de la conexión en el monitor en vez del SSID.
+\n Se buscará el fichero de configuración en:\n\n     %s\n\n Opciones:
+ -b Muestra las barras de velocidad en el widget
+ -s Muestra el SSID (o alias) en el widget
+ -c Envia un comando al widget en ejecucion:
+    s Muestra u oculta el SSID (o alias)
+    b Muestra u oculta las barras de velocidad
+    t Muestra totales de datos transferidos
+ -h Muestra esta ayuda
+' "$com" "$com" "$conf" >&"$fd"
+  printf '\n' >&"$fd"
+  imprime_dependencias " Para poder usar $com se necesitan estos programas:" "${dependencias[@]}" >&"$fd"
+  printf '\n Puedes sustituír los iconos por cualquier otro de tu tema. Para ello,
+ asígnalos en el fichero de configuración en forma de
+ icono-predeterminado=nombre-icono.\n\n Los iconos predeterminados son:\n\n'  >&"$fd"
+  for i in "${!iconos[@]}" ; do printf ' %s → %s\n' "$i" "${iconos[$i]}"; done  >&"$fd"
+  [[ -n $2 ]] && printf '\n %s\n' "$2" >&"$fd"
+  exit "$ret"
+}
+
+
+##################### COMPRUEBA CONECTIVIDAD ###################################
+# Si hay wifi, comprobaremos que se puede salir al exterior, ya sea con ping o
+# mediante la web de microsoft
+comprueba_conectividad(){
+  if ! ping -q -w 1 -c 1 8.8.8.8 >/dev/null 2>&1 || ! ping -q -w 1 -c 1 1.1.1.1 >/dev/null 2>&1
+  then status=3 ; signal_symbol+='-limited'
+  fi
+}
+
+
+##################### RFKILL ###################################################
+# Si hay algún rfkill de tipo wlan a 0, ya sea soft o hard, fallará
+comprueba_rfkill(){
+  local i t
+  local -i h=1 s=1
+  
+  for i in /sys/class/rfkill/* ; do
+    if [[ -r "$i/type" ]] && read -r t < "$i/type" && [[ $t == wlan ]] ; then
+      read -r h < "$i/hard" ; read -r s < "$i/soft" ; (( h || s )) && return 1
+    fi
+  done
+  return 0
+}
+
+
+#################### MOSTRAR_CANAL #############################################
+# Como parametro pasaremos un entero positivo que será tomado como MHz e imprime
+# el número de canal wifi.
+freq_to_channel(){
+  local -i f=$1
+  
+  if (( f == 2484 )) ; then printf '%d' '14'
+  elif (( f < 2484 )) ; then printf '%d' "$(( ( f - 2407 ) / 5 ))"
+  elif (( f >= 4910 && f <= 4980 )) ; then printf '%d' "$(( ( f - 4000 ) / 5 ))"
+  elif (( f < 5925 )) ; then printf '%d' "$(( ( f - 5000 ) / 5 ))"
+  elif (( f == 5935 )) ; then printf '%d' '2'
+  elif (( f <= 45000 )) ; then printf '%d' "$(( ( f - 5950 ) / 5 ))"
+  elif (( f >= 58320 && f <= 70200 )) ; then printf '%d' "$(( ( f - 56160 ) / 2160 ))"
+  else printf '?'
+  fi
+}
+
+#################### CALCULA BARRAS ############################################
+# Se le pasan dos opciones: $1 vdown, $2 vup.
+# Si tiene los límites configurados, muestra la barra. Si no, solo la velocidad.
+calcula_barras(){
+  local -i ibd ibu
+  local bd='' bu=''
+  if [[ -n ${alias_down[$ssid]} ]] ; then
+    (( ibd = ( $1 * 9 ) / ${alias_down[$ssid]} , ibd > 8 && ( ibd = 8 ) ))
+    bd="${barras[ibd]} "
+  fi
+  if [[ -n ${alias_up[$ssid]} ]] ; then
+    (( ibu = ( $2 * 9 ) / ${alias_up[$ssid]} , ibu > 8 && ( ibu = 8 ) ))
+    bu="${barras[ibu]} "
+  fi
+  printf '%s%s/s↓ %s%s/s↑' "$bd" "${ convert_b_to_h "$1" ; }" "$bu" "${ convert_b_to_h "$2" ; }"
+}
+
+
+#################### EXTRAE DATOS ENVIADOS / RECIBIDOS #########################
+# Se dejan en gtr y grx
+datos_enviados_recibidos(){
+  local i ign
+  local -i found=0
+  while read -r i grx ign ign ign ign ign ign ign gtx ign ; do
+    if [[ $i == "$interface": ]] ; then found=1 ; break ; fi
+  done 2>/dev/null <"$dev"
+  (( ! found )) && die "No se encuentra $interface en $dev"
+}
+
+
+#################### EXTRAE DATOS IW ###########################################
+# Se dejan datos en status signal_symbol ssid freq signal srx_spped stx_speed
+datos_iw(){
+  local l t
+  while read -r l t ; do
+    if [[ $l == Not ]] ; then status=1 ; signal_symbol=disconnected ; ssid='' ; freq=0 ; signal=0 ; srx_speed=0 ; stx_speed=0
+    elif [[ $l == Connected ]] ; then status=0
+    elif [[ $l == SSID: ]] ; then ssid=$t
+    elif [[ $l == freq: ]] ; then freq=${t%.*}
+    elif [[ $l == signal: ]] ; then
+      signal=${t% dBm}
+      if (( signal > -30 )) ;   then signal_symbol=excellent
+      elif (( signal > -50 )) ; then signal_symbol=good
+      elif (( signal > -70 )) ; then signal_symbol=ok
+      elif (( signal > -90 )) ; then signal_symbol=weak
+      else                           signal_symbol=none
+      fi
+    elif [[ $l == rx ]] ; then t=${t##*: } ; srx_speed=${t%%.*}
+    elif [[ $l == tx ]] ; then t=${t##*: } ; stx_speed=${t%%.*}
+    elif [[ $l == errorcode ]] && [[ $t != 0 ]] ; then die "Error en iw con error $t ($LINENO)"
+    fi
+  done < <( iw dev "${interface}" link 2>/dev/null ; printf '\nerrorcode %d\n' $? )
+  if (( status == 1 )) && ! comprueba_rfkill ; then status=2 ; signal_symbol=airplane ; fi
+}
+
+
+#################### NOTIFICACIONES ############################################
+# No se modifica ninguna variable
+notificaciones(){
+  # Miramos que l_status sea >0 porque así no vemos una notificación nada más abrir el widget
+  (( l_status >= 0 )) && if (( status != l_status )) ; then
+    (( status == 0 )) && notify-send -a "$com" -i "${iconos[$signal_symbol]}" -t 5000 "Conectado a ${alias_ssid[$ssid]:-$ssid}"
+    (( status == 1 )) && notify-send -a "$com" -i "${iconos[$signal_symbol]}" -t 5000 $'Desconectado\nBuscando redes disponibles…'
+    (( status == 3 )) && notify-send -a "$com" -i "${iconos[$signal_symbol]}" -t 5000 $'Conectividad limitada:\n'"${alias_ssid[$ssid]:-$ssid} no tiene acceso a internet" # Quizás esta debamos replantearla. Salta continuamente
+    (( status == 2 )) && notify-send -a "$com" -i "${iconos[$signal_symbol]}" -t 5000 $'Modo avión\nWifi no disponible'
+  elif (( status == 0 || status == 3 )) && [[ $ssid != "$l_ssid" ]] ; then # Cambio de red
+        notify-send -a "$com" -i "${iconos[$signal_symbol]}" -t 5000 $'Cambio de red\n'"Roaming de ${alias_ssid[$l_ssid]:-$l_ssid} a ${alias_ssid[$ssid]:-$ssid}"
+  fi
+}
+
+
+##################### COMPROBACIÓN PARÁMETROS Y OPCIONES #######################
+declare -i op_b=0 op_s=0 op_c=0
+declare op comando
+
+while getopts ":bsc:h" op; do
+  if   [[ $op = h ]] ; then uso 0
+  elif [[ $op = b ]] ; then (( op_b++ ))
+  elif [[ $op = s ]] ; then (( op_s++ ))
+  elif [[ $op = c ]] ; then
+    if [[ $OPTARG = [sbt] ]] ; then
+      (( op_c++ )) ; comando=$OPTARG
+    else
+      uso 1 "$OPTARG no es un comando válido"
+    fi
+  elif [[ $op = ':' ]] ; then uso 1 'No se le ha pasado un comando al parámetro -c'
+  elif [[ $op = '?' ]] ; then uso 1 "-$OPTARG no es un parámetro válido"
+  fi
+done
+shift $((OPTIND-1))
+
+(( op_b > 1 || op_s > 1 || op_c > 1 )) && uso 1 'No se pueden poner parámetros duplicados'
+(( $# > 1 )) && uso 1 'No se pueden pone varias interfaces'
+(( op_c && ( op_b + op_s ) )) && uso 1 'La opción -c no puede lanzarse junto a otra opción'
+(( op_c + $# > 1 )) && uso 1 'La opción -c debe lanzarse sin indicar niguna interfaz'
+(( !op_c && $# == 0 )) && uso 1 'No se ha indicado una interfaz'
+
+PATH+=:/sbin
+if ! comprueba_dependencias "${dependencias[@]}" ; then
+  imprime_dependencias "No se puede ejecutar $com. Resuelva dependencias:" "${dependencias[@]}" >&2;
+  die "Problema dependencias ($LINENO)"
+fi
+
+(( op_c )) && if ! envia_orden "$pipe" "$comando"
+              then qarma --error --title="$com" --text="No se han podido enviar el comanando $comando.<br />$errores_qarma ($LINENO)" ; exit 1
+              else exit 0
+              fi
+
+# Llegado a este punto, no hay errores y lanzamos main.
+readonly interface=$1
+main

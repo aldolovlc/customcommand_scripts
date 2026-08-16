@@ -1,0 +1,236 @@
+#!/bin/bash
+# CUSTOMCOMMAND-BATERIA
+# Mostramos en el panel de lxqt un icono de batería que sólo cambiaremos cuando
+# sea necesario.
+
+######################## CARGA LIBRERÍA ########################################
+# Lo primero, carga el fichero utils.bash, que está en cualquier directorio
+# XDG_DATA (o si no, se mira en los predefinidos) y si no, muestra un error.
+# Aún ni siquiera sabemos si es bash o qué versión
+for d in $( printf '%s\n' "${XDG_DATA_HOME:-${HOME}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" | tr ':' '\n' ) ; do
+  [ -r "${d}/customcommand/utils.bash" ] && . "${d}/customcommand/utils.bash" && d=loaded && break 
+done
+if [ loaded != "$d" ] ; then
+  printf '%s\n' 'Error cargando utils.bash' >&2
+  printf '%s\n' 'icon:ZGlhbG9nLWVycm9yLXN5bWJvbGlj text:RXJyb3I= tooltip:RXJyb3IgY2FyZ2FuZG8gdXRpbHMuYmFzaA=='
+  exit 1
+fi
+unset -v d
+# Si se ha llegado hasta aquí, ya sabemos que tenemos al menos BASH 5.3, todos
+# los utils cargados y está establecida la variable XDG_RUNTIME_DIR
+
+
+##################### ALGUNAS VARIABLES GLOBALES ###############################
+# La mayoría solo serán usadas en unas pocas funciones interdependientes, pero
+# se ponen globales para que no molesten en otro sitio.
+readonly sysfs_enchufe=/sys/class/power_supply/ADP1/online
+readonly sysfs_bateria=/sys/class/power_supply/BAT1/capacity
+readonly dependencias=( notify-send flock mkfifo rm tr base64 qarma )
+readonly com=${0##*/}
+readonly pipe="${XDG_RUNTIME_DIR}/${com}.pipe"
+borrar_pipe(){ exec 3>&- ; rm -- "$pipe" >/dev/null 2>&1 ; } #Se establecerá como trap solo tras el lock
+readonly conf="${XDG_CONFIG_HOME:-${HOME}/.config}/${com}"
+readonly html='<html><head><title>Bateria</title><body><img alt="grafica" src="data:image/png;base64, %s "></body></html>'
+readonly orden_gnuplot='set term png ; set xdata time ; set timefmt "%s" ; set format x "%H:%M" ; set xlabel "Hora" ; set ylabel "Porcentaje" ; set yrange [0:100] ; set palette defined (0 "grey", 1 "green", 2 "yellow", 3 "red") ; set cbrange [0:3] ; unset colorbox ; set grid ; unset key ; plot "-" using 1:2:3 with lines lc palette lw 3 title "Uso batería" ;'
+readonly errores_qarma="¿Está el widget $com en ejecución? Busca $pipe en lslocks"
+declare -a csv
+declare -a iconos
+declare -a iconos_notify
+declare -A iconos_reglas=( [formato_icono]=battery-level-%d-symbolic
+                           [formato_icono_cargando]=battery-level-%d-charging-symbolic
+                           [formato_icono_lleno]=battery-level-100-symbolic
+                           [formato_icono_lleno_cargando]=battery-100-charging-symbolic )
+
+
+##################### GENERA ICONOS Y CARGA NUEVOS #############################
+# Se genera el array de iconos.
+# Se tiene en cuenta que puede haber un fichero de configuración.
+# Se dejan los iconos en iconos_reglas, y los generados en iconos.
+# VARIABLES GLOBALES: iconos_reglas:RW iconos:W iconos_notify:W conf:R
+generar_array_iconos(){
+  local i nuevo_icono
+
+  for i in "${!iconos_reglas[@]}" ; do
+    if nuevo_icono="${ busca_opcion_conf "$i" "$conf" ; }" ; then
+      iconos_reglas[$i]="$nuevo_icono"
+    fi
+  done
+  for i in 0 10 20 30 40 50 60 70 80 90 ; do
+    iconos+=( "${ printf "${iconos_reglas[formato_icono]}" $i | base64 -w 0 ; }" )
+  done
+  iconos+=( "${ printf "${iconos_reglas[formato_icono_lleno]}" 100 | base64 -w 0 ; }" )
+  for i in 0 10 20 30 40 50 60 70 80 90 ; do
+    iconos+=( "${ printf "${iconos_reglas[formato_icono_cargando]}" $i  | base64 -w 0 ; }" )
+  done
+  iconos+=( "${ printf "${iconos_reglas[formato_icono_lleno_cargando]}" 100  | base64 -w 0 ; }" )
+  for i in 0 10 20 ; do
+    iconos_notify+=( "${ printf "${iconos_reglas[formato_icono]}" $i ; }" )
+  done
+}
+
+
+##### COMPRUEBA SI LA BATERÍA HA CAMBIADO DE ESTADO Y ACTUALIZA WIDGET #########
+# La primera vez siempre se ejecutará y cambiará el valor del timeout.
+# Variables delcaradas fuera: ant_carga:RW ant_enchufe:RW ant_icono:RW tiempo:W
+# Variables globales: csv:W op_t:R iconos:R iconos_notify:R
+actualiza_bateria(){
+  local des='' muestra_t muestra_i fmt='%s%%'
+  local -i carga enchufe icono color
+
+  # Leemos los nuevos valores de SysFS
+  read -r carga 2>/dev/null <"$sysfs_bateria" || die "Error leyendo SYSFS $sysfs_bateria ($LINENO)"
+  read -r enchufe 2>/dev/null <"$sysfs_enchufe" || die "Error leyendo SYSFS $sysfs_enchufe ($LINENO)"
+  
+  # Si no ha cambiado nada, salimos de la función sin hacer nada, salvo que pasemos force
+  (( carga == ant_carga && enchufe == ant_enchufe )) && [[ $1 != force ]] && return 0
+  
+  # Algo ha cambiado, se actualiza y pasamos la orden para que se muestre el nuevo widget
+  # También puede ser que se fuerce la actualización
+  (( icono = ( carga + 4 ) / 10 ))
+  if (( enchufe )) ; then (( icono += 11 )) ; else des='des' ; fi
+  if (( op_t )) ; then
+    if (( carga<10 )) ; then fmt=' %s%% ' ; elif (( carga<100)) ; then fmt=' %s%%' ; fi
+    printf -v muestra_t "$fmt" "${carga}"
+  else 
+    if [[ $1 == force ]] ; then muestra_t='' ; else muestra_t=notext ; fi
+  fi
+  if (( icono != ant_icono )) ; then muestra_i="${iconos[icono]}" ; else muestra_i=noicon ; fi
+  cambia_widget "${muestra_t}" "${muestra_i}" "<p>Portátil ${des}enchufado<br />Batería al ${carga}%</p>" 
+       
+  #Mostramos notificación en casos especiales
+  (( ! enchufe )) && if (( carga < 5 && ant_carga >= 5))
+  then notify-send -i "${iconos_notify[0]}" -t 10000 'Batería en estado crítico (<5%)' 'Conecte el portátil o apáguelo.'
+  elif (( carga < 10 && ant_carga >= 10 ))
+  then notify-send -i "${iconos_notify[1]}" -t 5000 'Batería baja (<10%)' 'Conecte el portátil.'
+  elif (( carga < 20 && ant_carga >= 20))
+  then notify-send -i "${iconos_notify[2]}" -t 5000 'Batería baja (<20%)' 'Conecte el portátil.'
+  fi
+  
+  # Los valores nuevos pasan a ser los antiguos
+  ant_carga=$carga ; ant_enchufe=$enchufe ; ant_icono=$icono
+  
+  # Guardamos una nueva entrada en el log
+  if (( enchufe )) then color=1
+  elif (( carga > 20 )) then color=0
+  elif (( carga > 10 )) then color=2
+  else color=3
+  fi
+  csv+=( "$(( EPOCHSECONDS + offset )) $carga $color" )
+  
+  # Dependiendo del estado de la carga, tendremos diferente tiempo de espera
+  if (( carga > 10 || enchufe ))
+  then tiempo=60
+  else tiempo=20
+  fi
+}
+
+
+################ MUESTRA EL USO DEL PROGRAMA ###################################
+# Muestra una ayuda. Devuelve true.
+# Variables globales: dependencias_widger:R dependencias_grafica:R
+uso(){
+  local i
+  local -i fd ret
+  if [[ ${1:-0} = 0 ]] ; then fd=1 ; ret=0 ; else fd=2 ; ret=1 ; fi
+  
+  printf 'Uso: %s [-t|-c comando|-h]\n
+ Genera por la salida estándar los iconos necesarios para controlar el nivel de
+ la batería para el widget Custom-command del panel de lxqt en modo contínuo y
+ salida estructurada.\n     
+ -t Muestra el porcentaje de batería junto al icono
+ -c Envía un comando al widget en funcionamiento. Los comandos disponible son:
+    g Muestra una gráfica de uso de la batería.
+    t Muestra u oculta el porcentaje de uso de la batería.
+ -h Muestra esta ayuda\n     
+ Puedes configurar nuevos iconos en %s
+ estableciendo las opciones siguientes:\n\n' "$com" "$conf" >&"$fd"
+ 
+  for i in "${!iconos_reglas[@]}" ; do
+    printf ' %s = %s (por defecto)\n' "$i" "${iconos_reglas[$i]}"
+  done >&"$fd"
+  printf '\n' >&"$fd"
+  imprime_dependencias " Para poder usar $com se necesitan estos programas:" "${dependencias[@]}" >&"$fd"
+  [[ -n $2 ]] && printf '\n %s\n' "$2" >&"$1"
+  exit "$ret"
+}
+
+########### BUCLE PRINCIPAL DEL PROGRAMA #######################################
+# Desde aquí se vigila el estado de la batería y se espera a recibir órdenes
+main(){
+  # Esta es la función que va a servir de servidor
+  # Primero creamos el fifo
+  [[ -e $pipe ]] || mkfifo "$pipe" || die "Error creando pipe ($LINENO)"
+  [[ -p $pipe ]] || { rm "$pipe" && mkfifo "$pipe" ; } || die "Error creando pipe ($LINENO)"
+  
+  # Ya tenemos el fifo. Ahora lo abrimos en modo RW y establecemos el lock.
+  exec 3<>"$pipe" || die "Error abriendo pipe ($LINENO)"
+  flock -n 3 || die "Error estableciendo lock ($LINENO). ¿Está el widget ejecutándose?"
+  
+  # Ya somos servidor. Establecemos el trap.
+  trap borrar_pipe EXIT
+  
+  local -i ant_carga=101 ant_enchufe=2 ant_icono=25 tiempo=0
+  local orden=''
+  
+  # Generamos el array iconos y iconos_notify
+  generar_array_iconos
+  
+  while true; do # A partir de aquí leemos de la tubería buscando órdenes
+    if read -r -t "$tiempo" -u 3 orden ; then
+      if [[ $orden == g ]] ; then actualiza_bateria force ; mostrar_grafica
+      elif [[ $orden == t ]] ; then (( op_t = ! op_t )) ; actualiza_bateria force
+      else qarma --error --title="$com" --text="No se reconoce el comando $orden" &
+      fi
+    else
+      actualiza_bateria
+    fi
+  done
+}
+
+
+########## MOSTRAMOS GRÁFICA DE USO DE LA BATERÍA ##############################
+# Variables globales: csv:R orden_gnuplot:R html:R 
+mostrar_grafica(){
+  local png_b64
+  
+  png_b64="${ printf '%s\n' "${csv[@]}" | gnuplot -e "$orden_gnuplot" 2>/dev/null | base64 -w 0 ; }"
+  qarma --text-info --title="$com" --cancel-label='' --ok-label='' \
+        --filename <( printf "$html" "$png_b64"  ) --html --no-interaction \
+        --width=685 --height=535 &
+  return 0
+}
+
+
+############ PRINCIPIO DE EJECUCIÓN ############################################
+declare -i op_t=0 op_c=0
+declare opcion comando
+
+while getopts ':htc:' opcion; do
+  if   [[ $opcion == h ]] ; then uso 0
+  elif [[ $opcion == t ]] ; then (( op_t++ ))
+  elif [[ $opcion == c ]] ; then
+    if [[ $OPTARG = [gt] ]] ; then
+      (( op_c++ )) ; comando=$OPTARG
+    else
+      uso 1 "$OPTARG no es un comando válido"
+    fi
+  elif [[ $opcion == '?' ]] ; then uso 1 "-$OPTARG no es parámetro válido"
+  elif [[ $opcion == ':' ]] ; then uso 1 'No se le ha pasado un comando al parámetro -c'
+  else uso 1 "Error analizando opciones ($LINENO)"
+  fi
+done
+shift $(( OPTIND - 1 ))
+
+(( $# > 0 || op_t + op_c > 1 )) && uso 1 'No se pueden poner varias opciones a la vez, ni pasar argumentos'
+
+if ! comprueba_dependencias "${dependencias[@]}" ; then
+  imprime_dependencias "No se puede ejecutar $com. Resuelva dependencias:" "${dependencias[@]}" >&2;
+  die "Problema dependencias ($LINENO)"
+fi
+
+(( op_c )) && if ! envia_orden "$pipe" "$comando"
+              then qarma --error --title="$com" --text="Error enviando el comando $comando.<br />$errores_qarma ($LINENO)" ; exit 1
+              else exit 0
+              fi
+
+main

@@ -1,0 +1,457 @@
+#!/bin/bash
+# CUSTOMCOMMAND-AEMET
+# Mostramos en el panel de Lxqt un icono con la previsión meteorológica prevista
+# según el feed horario de AEMET
+
+# Autor: Alberto Domínguez (aldolo.vlc@gmail.com)
+# Licencia: MIT (en serio, a quién le va a interesar esto)
+# Fecha: 2026-08-16T13:05:39
+
+
+######################## CARGA LIBRERÍA ########################################
+# Lo primero, carga el fichero utils.bash, que está en cualquier directorio
+# XDG_DATA (o si no, se mira en los predefinidos) y si no, muestra un error.
+# Aún ni siquiera sabemos si es bash o qué versión. Dejaremos en la variable
+# 'share' el directorio donde hemos encotrado la librería para poder cargar los
+# iconos.
+share=''
+for d in $( printf '%s\n' "${XDG_DATA_HOME:-${HOME}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" | tr ':' '\n' ) ; do
+  [ -r "${d}/customcommand/utils.bash" ] && . "${d}/customcommand/utils.bash" && share="${d}/customcommand/aemet" && d=loaded && break
+done
+if [ loaded != "$d" ] ; then
+  printf '%s\n' 'Error cargando utils.bash' >&2
+  printf '%s\n' 'icon:ZGlhbG9nLWVycm9yLXN5bWJvbGlj text:RXJyb3I= tooltip:RXJyb3IgY2FyZ2FuZG8gdXRpbHMuYmFzaA=='
+  exit 1
+fi
+unset -v d
+# Si se ha llegado hasta aquí, ya sabemos que tenemos al menos BASH 5.3, todos
+# los utils cargados y está establecida la variable XDG_RUNTIME_DIR
+
+
+##################### ALGUNAS VARIABLES GLOBALES ###############################
+# La mayoría solo serán usadas en unas pocas funciones interdependientes, pero
+# se ponen globales para que no molesten en otro sitio.
+readonly dependencias=( flock curl mkfifo rm tr base64 qarma date )
+readonly com=${0##*/}
+readonly pipe="${XDG_RUNTIME_DIR}/${com}.pipe"
+#Se establecerá como trap solo tras el lock
+borrar_pipe(){ exec 3>&- ; rm "$pipe" >/dev/null 2>&1 ; }
+readonly errores_qarma="Error enviando el comando %s<br />¿Está el widget $com en ejecución? Busca $pipe en lslocks"
+### IMPORTANTE: Según la documentación de QT6, la etiqueta STYLE no está
+###             soportada de forma pública y en futuras versiones podría dejar
+###             de funcionar.
+readonly f_string_tooltip='<html><head><title>Tooltip</title><style>.dato { font-size: large; } .actual { font-style: italic; }</style></head><body><img style="float: left;" width="75" height="75" src="%s" /><h4 align="center">%s</h4><h5 align="center">%s</h5><div align="center"></div><div align="center">%s</div><ul type="circle" style="-qt-list-indent: 0; margin-left: 15px;"><li><i>Temperatura:</i> <span class="dato">%s ºC</span></li><li><i>Sensación térmica:</i> <span class="dato">%s ºC</span></li><li><i>Humedad:</i> <span class="dato">%s%%</span></li><li><i>Viento:</i> <span class="dato">%s %s Km/h</span></li><li><i>Racha máxima:</i> <span class=dato">%s Km/h</span></li><li><i>Orto y ocaso:</i><br /><span class="dato">%s y las %s</span></li></ul>%s<p>Generado el día %s</p></body></html>'
+readonly f_string_calendario_header='<html><head><title>Previsión</title><style>.noche { background-color: DarkBlue; color: White; }</style></head><body><h3 align="center">Previsión próximas horas</h3><h4 align="center"><a href="https://www.aemet.es/es/eltiempo/prediccion/municipios%s">%s <span style="font-size: small;">(%s)</span></a></h4><p align="center">Generado el día %s</p><table width="100%%" cellpadding="10" border="1" style="border-style: dash; border-collapse: collapse;" valign="middle"><tr><th>Hora</th><th colspan="2">Estado del cielo</th><th>Temperatura</th><th>Humedad</th><th>Viento</th></tr>'
+readonly f_string_calendario_horas='<tr%s><td>%s:00%s%s</td><td width="75"><img src="%s" height="75" width="75" /></td><td>%s</td><td>Temperatura: %s ºC<br />Sensación: %s ºC</td><td>Humedad rel.: %s%%%s%s</td><td>%s %s km/h<br/>Racha max.: %s km/h</td></tr>'
+readonly f_string_calendario_cambio_dia='<tr><td colspan="6" align="center"><b>%s</b></td></tr>'
+declare -a codigos
+
+
+########## CALENDARIO ##########################################################
+# Mira el código AEMET que hay en codigos[mostrar] y si a la hora que estamos
+# hay alguna previsión, mostramos todas las que haya hasta que se agoten. No
+# se comprueba que esté actualizado.
+calendario(){
+  local -i s now=$EPOCHSECONDS
+  local d h l_d=32 es_noche es_orto es_ocaso es_lluvia es_nieve info c=${codigos[mostrar]}
+  # Se comprueba que existe al menos la previsión de la hora en curso o se
+  # muestra un error
+  printf -v d '%(%d)T' "$now" ; printf -v h '%(%H)T' "$now"
+  if [[ -z ${previsiones["$c|$d|$h|cielo"]} ]] ; then
+    qarma --error --title="$com" --text="La previsión no está disponible" &
+    return 1
+  fi
+  # Se genera la cabecera de la tabla teniendo en cuenta que el generado de
+  # AEMET está en UTC aunque esté mal puesto.
+  printf -v info "$f_string_calendario_header" "${previsiones["$c|||web"]}" \
+                                               "${previsiones["$c|||localidad"]}" \
+                                               "${previsiones["$c|||provincia"]}" \
+    "${ printf '%(%e a las %H:%M)T' "$(( ${ date -d "${previsiones["$c|||elaborado"]}" +%s ; } + offset ))" ; }"                
+                                               
+  # Se muestra la información desde la hora actual hasta la primera vez que una
+  # hora no exista
+  for (( s=now ; ; s+=3600 )) ; do
+    es_noche='' ; es_orto='' ; es_ocaso='' ; es_lluvia='' ; es_nieve=''
+    printf -v d '%(%d)T' "$s" ; printf -v h '%(%H)T' "$s"
+    # La hora ya no existe. Salimos y fuera del bucle cerramos la tabla.
+    [[ -z ${previsiones["$c|$d|$h|cielo"]} ]] && break
+    if [[ $d != "$l_d" ]] ; then # CAMBIO DE DIA. Se muestra el día nuevo en negrita
+      l_d=$d; info+="${ printf "$f_string_calendario_cambio_dia" "${ printf '%(%A, %e de %B)T' "$s" ; }" ; }"
+    fi
+    # Las filas de noche irán en azul
+    [[ ${previsiones["$c|$d|$h|icono"]} = *n ]] && es_noche=' class="noche"'
+    [[ ${previsiones["$c|$d||orto"]:0:2} = "$h" ]] && es_orto="<br />Orto:<br />${previsiones["$c|$d||orto"]}"
+    [[ ${previsiones["$c|$d||ocaso"]:0:2} = "$h" ]] && es_ocaso="<br />Ocaso:<br />${previsiones["$c|$d||ocaso"]}"
+    # Lluvia y nieve sólo se metían al array de previsiones si eran distintas de cero.
+    [[ ${previsiones["$c|$d|$h|lluvia"]} ]] && es_lluvia="<br />Lluvia: ${previsiones["$c|$d|$h|lluvia"]}"
+    [[ ${previsiones["$c|$d|$h|nieve"]} ]] && es_nieve="<br />Nieve: ${previsiones["$c|$d|$h|nieve"]}"  
+    # Se genera cada fila con una hora
+    info+="${ printf "$f_string_calendario_horas" "$es_noche" \
+                                                  "$h" \
+                                                  "$es_orto" \
+                                                  "$es_ocaso" \
+                                                  "${share}/${previsiones["$c|$d|$h|icono"]}.png" \
+                                                  "${previsiones["$c|$d|$h|cielo"]}" \
+                                                  "${previsiones["$c|$d|$h|temperatura"]}" \
+                                                  "${previsiones["$c|$d|$h|sensacion"]}" \
+                                                  "${previsiones["$c|$d|$h|humedad"]}" \
+                                                  "$es_lluvia" \
+                                                  "$es_nieve" \
+                                                  "${flechas["${previsiones["$c|$d|$h|direccion"]}"]}" \
+                                                  "${previsiones["$c|$d|$h|velocidad"]}" \
+                                                  "${previsiones["$c|$d|$h|racha"]}" ; }"
+  done
+  info+='</table></body></html>'
+  # Se muestra la tabla con Qarma. Alto y ancho podría ser necesario cambiarlo
+  qarma --text-info --title="$com" --name="$com" --cancel-label='' --ok-label='' \
+        --filename <( echo "$info" ) --height=600 --width=1000 --html &
+  return 0
+}
+
+
+################## REFRESCAR ###################################################
+# Esta función genera el tooltip y los mensajes que se deben mostrar en widget
+# Solo hace algo realmente útil cuando se cambia de ciudad o se actualiza algún
+# feed. Siempre que se entra se comprueba que no haya ningún feed caducado o se
+# actualizará aunque no lo mostremos.
+# El timeout de la función main se calculará como dos segundos si hay que
+# cambiar la info, o el tiempo de refresco de feed más pequeño.
+refrescar(){
+  local dia hora max_string=0 tooltip icono lista='' c=${codigos[mostrar]} i=0
+  local -i j elaborado actualizado=0 ya=$EPOCHSECONDS
+  # Guardamos en dia y hora el actual, con un cero delante para poder usarlo
+  # comparando hashes
+  printf -v dia '%(%d)T' "$ya" ; printf -v hora '%(%H)T' "$ya"
+  # Actualizamos todos los feeds que sean necesarios
+  for i in "${codigos[@]}" ; do
+    if (( proxima_actualizacion["$i"] < EPOCHSECONDS )) ; then
+      descarga_parsea_xml "$i"
+      # Solo pondremos el flag ACTUALIZADO si el feed **QUE MOSTRAMOS** tiene
+      # nuevos datos, o bien no tenemos datos que mostrar, porque eso
+      # significará que la red no va y estaremos cambiando el tooltip.
+      [[ ( $i == "$c" ) && ( $? == 0 || -z "${previsiones["$c|$dia|$hora|cielo"]}" ) ]] && actualizado=1
+    fi
+  done
+  # Se ha actualizado el feed, se han cambiado opciones o falla la recarga de un
+  # feed del que no hay datos. Toca reconfigurar.
+  if (( actualizado )) || [[ $1 = 'force' ]] ; then
+    # Si hay más de un código mostraremos las localidades en el tooltip
+    if (( ${#codigos[@]} > 1 )) ; then
+      lista="<p>Localidades cargadas:</p><ol style='-qt-list-indent: 1;'>"
+      for (( i=0; i<${#codigos[@]} ; i++)) ; do
+        lista+='<li' ; (( i == mostrar )) && lista+=' class="actual"'
+        # Puede que la localidad de algún feed no esté disponible. Pndremos
+        # su código
+        lista+=">${previsiones["${codigos[i]}|||localidad"]:-${codigos[i]}}</li>"
+      done
+      lista+='</ol>'
+    fi
+    # Solo generaremos la info del tooltip y el widget si está la previsión de
+    # la hora actual. Puede que el feed esté desactualizado, pero nos da igual
+    # mientras haya una previsión aunque sea vieja. Sólo mostraremos error
+    # si el feed no está cargado o todas las previsiones han pasado.
+    if [[ -n ${previsiones["$c|$dia|$hora|cielo"]} ]] ; then
+      # El icono para el tooltip es la ruta en base64
+      icono="${ printf '%s' "$share/${previsiones["$c|$dia|$hora|icono"]}_p.png" | base64 -w 0; }"
+      # Generamos el tooltip. La hora de generación del XML hay que pasarla a
+      # hora local
+      printf -v tooltip "$f_string_tooltip" \
+      "$share/${previsiones["$c|$dia|$hora|icono"]}.png" \
+      "${previsiones["$c|||localidad"]}" \
+      "${previsiones["$c|||provincia"]}" \
+      "${previsiones["$c|$dia|$hora|cielo"]^}" \
+      "${previsiones["$c|$dia|$hora|temperatura"]}" \
+      "${previsiones["$c|$dia|$hora|sensacion"]}" \
+      "${previsiones["$c|$dia|$hora|humedad"]}" \
+      "${flechas["${previsiones["$c|$dia|$hora|direccion"]}"]}" \
+      "${previsiones["$c|$dia|$hora|velocidad"]}" \
+      "${previsiones["$c|$dia|$hora|racha"]}" \
+      "${previsiones["$c|$dia||orto"]}" \
+      "${previsiones["$c|$dia||ocaso"]}" \
+      "$lista" \
+      "${ printf '%(%e a las %H:%M)T' "$(( ${ date -d "${previsiones["$c|||elaborado"]}" +%s ; } + offset ))" ; }"
+      #((DEBUG)) && notify-send "${ printf 'Next refresh %(%d-%m-%Y %H:%M:%S)T\nInfo now: %d' "${proxima_actualizacion["$c"]}" "$hora" ; }"
+      # Generamos las salidas que según las opciones se mostrarán en el widget.
+      salidas=( )
+      (( op_l )) && salidas+=( "${previsiones["$c|||localidad"]}" )
+      (( op_t )) && salidas+=( "T ${previsiones["$c|$dia|$hora|temperatura"]}ºC" )
+      (( op_s )) && salidas+=( "ST ${previsiones["$c|$dia|$hora|sensacion"]}ºC" )
+      (( op_u )) && salidas+=( "HR ${previsiones["$c|$dia|$hora|humedad"]}%" )
+      (( op_v )) && salidas+=( "${flechas["${previsiones["$c|$dia|$hora|direccion"]}"]} ${previsiones["$c|$dia|$hora|velocidad"]} Km/h" )
+      (( op_r )) && salidas+=( "R ${previsiones["$c|$dia|$hora|racha"]} Km/h" )
+      # Cuando tenemos todas las salidas generadas, miramos cuál es la más larga
+      # y hacemos padding con espacio las demásm dejándolas centradas.
+      if (( ${#salidas[@]} > 1 )) ; then
+        local blank='                    '
+        for (( i=0 ; i<${#salidas[@]} ; i++)) ; do
+          (( ${#salidas[i]} > max_string )) && (( max_string = ${#salidas[i]} ))
+        done
+        for (( i=0 ; i<${#salidas[@]} ; i++)) ; do
+          (( j = max_string-${#salidas[i]} ))
+          salidas[i]="${ printf '%s%s%s' "${blank:0:$((j/2))}" "${salidas[i]}" "${blank:0:$(((j/2)+(j%2)))}" ; }"
+        done
+        # Es una nueva configuración con más de un dato a mostrar. Cada dos
+        # segundos se actualizará el widget. 
+        tiempo=2
+      else
+        # Se muestra como mucho un dato en el widget. Se actualizará el widget
+        # pensando en que el bucle de actualizaciones se active la primera vez
+        # que vuelva a entrar a refrescar.
+        (( tiempo = proxima_actualizacion["$c"] - EPOCHSECONDS + 1 )) ; fi
+    else
+      # Si se llega aquí es porque nunca se ha logrado cargar el feed o el que
+      # hay ya ha perdido vigencia (se descargan cada hora, caducan a cada hora
+      # en punto y tienen 48 horas de previsiones).
+      icono=$icono_error #Icono de error simbólico
+      printf -v tooltip '<h4 align="center">Error descargando XML</h4></p>Reintentando a las %(%H:%M:%S)T</p>%s' \
+                        "${proxima_actualizacion["$c"]}" "$lista"
+      salidas=( "No disponible" )
+      (( tiempo = proxima_actualizacion["$c"] - EPOCHSECONDS + 1 ))
+    fi
+    # Este cambia widget se ejecuta cuando ha habido una reconfiguración.
+    # El tooltip y el icono no cambiarán.
+    cambia_widget "${salidas[0]}" "$icono" "$tooltip"
+  else
+    # Cuando llegas aquí sabes perfectamente que en salidas, icono y tooltip
+    # tienes lo que has de mostrar, y que si va bien solo se volverá en dos
+    # segundos para cambiar el indicador.
+    # cuando se actualicen los datos no se llega aqui.
+    cambia_widget "${salidas[tic%${#salidas[@]}]}" "noicon" "notooltip"
+  fi
+}
+
+
+########### DESCARGA Y PARSEA XML ##############################################
+# Estas dos funciones trabajan juntas.
+# Parsea XML devuelve una especie de CSV del tipo:
+# dia(dos dígitos)|hora(dos dígitos)|concepto|valor.
+# Los conceptos sin día u hora asociado muestran el campo vacío. Por ejemplo
+# ||localidad|Pego
+parsea_xml(){
+  local -a param=(
+     # Del enlace sólo nos quedamos con el código
+    -t -m /root/origen/enlace -o '||enlace|' -v 'substring-after(., "-id")' -n
+    -t -m /root/elaborado -o '||elaborado|' -v . -n 
+    -t -m /root/nombre -o '||localidad|' -v . -n 
+    -t -m /root/provincia -o '||provincia|' -v . -n
+    -t -m /root/origen/enlace -o '||web|' -v 'substring-after(., "horas")' -n
+     # De las fechas sólo nos quedamos con el día del mes. Obviamente el mes y
+     # el año no hacen falta si solo hay 48 horas de previsiones de previsiones.
+    -t -m /root/prediccion/dia -v 'substring(@fecha, 9, 2)' -o '||orto|' -v @orto -n
+                               -v 'substring(@fecha, 9, 2)' -o '||ocaso|' -v @ocaso -n
+    -t -m /root/prediccion/dia/estado_cielo -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|icono|' -v . -n 
+                                            -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|cielo|' -v @descripcion -n
+     # Solo nos interesa la lluvia y nieve si son distintos de cero.
+    -t -m '/root/prediccion/dia/precipitacion[text() != "0"]' -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|lluvia|' -v . -n
+    -t -m '/root/prediccion/dia/nieve[text() != "0"]' -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|nieve|' -v . -n
+    -t -m /root/prediccion/dia/temperatura -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|temperatura|' -v . -n
+    -t -m /root/prediccion/dia/sens_termica -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|sensacion|' -v . -n
+    -t -m /root/prediccion/dia/humedad_relativa -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|humedad|' -v . -n
+    -t -m /root/prediccion/dia/viento -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|direccion|' -v direccion -n
+                                      -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|velocidad|' -v velocidad -n
+    -t -m /root/prediccion/dia/racha_max -v 'substring(../@fecha, 9, 2)' -o '|' -v @periodo -o '|racha|' -v . -n )
+  # Tenemos que indicar a xmlstarlet que es ISO-8859-15 porque el feed de aemet
+  # está mal generado. Las localidades están en UTF-8 y los demás textos en ISO.
+  # Si hay alguna descripción con caracteres más allá del código 127, nos lo
+  # vamos a colar.  
+  xmlstarlet sel --encode 'ISO-8859-15' "${param[@]}" - 
+}
+
+# Acepta un número de código de aemet y devuelve 0 si ha refrescado el feed,
+# 1 si el feed descargado es el mismo que ya se tenía
+# 2 si hay un error de red.
+# Cualquier otro fallo potencialmente más grave (por ejemplo, 404 o feed no
+# correspondientes a la url) harán terminar el script.
+descarga_parsea_xml(){
+  local borrar p_day p_hour p_subject p_data xml codigo=$1
+  local -i r_curl
+  # Se descarga el feed a una variable en vez de a un fichero. Sabemos que en el
+  # feed no pueden haber caracteres nulos.
+  xml="${ curl --silent --fail "https://www.aemet.es/xml/municipios_h/localidad_h_${codigo}.xml" ; }" ; r_curl=$?
+  # La web de aemet se ha vuelto loca y da 404. Salimos del programa.
+  (( r_curl == 22 )) && die "El código $codigo no devuelve un XML. Comprueba que existe."
+  # Un error de curl (que será casi siempre que el wifi no va): volveremos a
+  # intentar descargar el feed en 30 segundos.
+  (( r_curl )) && { (( proxima_actualizacion["$codigo"] = EPOCHSECONDS + 30 )) ; return 2 ; }
+  # Llegados aquí, el feed se ha descargado bien. La próxima actualización
+  # será para la siguiente hora en punto.
+  (( proxima_actualizacion["$codigo"]=( ( EPOCHSECONDS + 3600 ) / 3600 ) * 3600 ))
+  # Analizamos el csv que nos ha devuelto parsea_xml
+  while IFS='|' read -r p_day p_hour p_subject p_data ; do
+    if [[ $p_subject = 'enlace' ]] ; then
+      # La web de aemet se ha vuelto loca y devuelve un feed que no es el de la
+      # url
+      [[ $p_data != "$codigo" ]] && die "El xml descargado para el codigo AEMET $codigo devuelve ${p_data}"
+    elif [[ $p_subject = 'elaborado' ]] ; then
+      # Si es el mismo que ya tenemos en memoria, devolvemos 1.
+      if [[ ${previsiones["$codigo|||elaborado"]:-1970-01-01T00:00:00} = "$p_data" ]] ; then
+        return 1
+      else
+        # Si llegamos aquí, es que el feed es nuevo o la primera vez que lo
+        # descargamos. Borramos cualquier rastro de alguna vesión anterior en
+        # memoria
+        for borrar in "${!previsiones[@]}" ; do
+          [[ $borrar = "${codigo}|"* ]] && unset "previsiones[$borrar]"
+        done
+        # Guardamos el elaborado que hemos del que hemos descargado
+        previsiones["$codigo|||elaborado"]=$p_data
+      fi
+    else
+      # Y guardamos todos los datos del feed
+      previsiones["$codigo|$p_day|$p_hour|$p_subject"]=$p_data
+    fi
+  done < <( printf '%s' "$xml" | parsea_xml )
+  return 0
+}
+
+################ MUESTRA EL USO DEL PROGRAMA ###################################
+# Finaliza el programa mostrando una ayuda. Devuelve true cuando se llama con -h
+# y devuelve fallo cuando se muestra por un error invocando el comando.
+# $1 indica si se muestra como resultado de un error (1) o como una llamada a -h
+# (0). $2 es un mensaje explicando por qué ha fallado la invocación.
+uso(){
+  local i
+  local -i fd ret
+  if [[ ${1:-0} = 0 ]] ; then fd=1 ; ret=0 ; else fd=2 ; ret=1 ; fi
+
+  printf 'Uso: %s [-l][-t][-s][-u][-v][-r] codigo_aemet ...
+     %s {-c comando|-h}\n  
+ Genera por la salida estándar los iconos y textos necesarios para mostrar la
+ previsión horaria de AEMET en el widget Custom-command del panel de lxqt en
+ modo contínuo y salida estructurada.\n
+ -l -t -s -u -v -r Muestra respectivamente la localidad, la temperatura, la
+   sensación térmica, la humedad, el viento y la rácha máxima. En caso de
+   mostrar varios a la vez, la información rotará cada segundo.
+ -c Se le envía un comando al widget en ejecución. Puede ser alguno de los
+   siguientes:
+   {l t s u v r} Activa o desactiva, según el caso, la opción del apartado
+   anterior.
+   a Muestra la localidad anterior
+   p Muestra la localidad posterior
+   d Muestra información detallada para las próximas horas
+ -h Muestra esta ayuda\n\n' "$com" "$com" >&"$fd"
+  imprime_dependencias " Para poder usar $com se necesitan estos programas:" "${dependencias[@]}" >&"$fd"
+  [[ -n $2 ]] && printf '\n %s\n' "$2"
+  exit "$ret"
+}
+
+
+########### BUCLE PRINCIPAL DEL PROGRAMA #######################################
+main(){
+  # Esta es la función que va a servir de servidor
+  # Primero creamos el fifo que usaremos para recibir comandos y como
+  # método para sleep.
+  [[ -e $pipe ]] || mkfifo "$pipe" || die "Error creando pipe ($LINENO)"
+  [[ -p $pipe ]] || { rm "$pipe" && mkfifo "$pipe" ; } || die "Error creando pipe ($LINENO)"  
+  # Ya tenemos el fifo. Ahora lo abrimos en modo RW y establecemos el lock.
+  exec 3<>"$pipe" || die "Error abriendo pipe ($LINENO)"
+  flock -n 3 || die "Error estableciendo lock ($LINENO). ¿Está el widget ejecutándose?"  
+  # Ya somos servidor. Establecemos el trap.
+  trap borrar_pipe EXIT
+  # Variables que son locales pero en realidad son globales.
+  local orden
+  local -A previsiones
+  local -Ai proxima_actualizacion
+  local -a salidas
+  local -i mostrar=0 tic=0 tiempo=0 l_scroll=0
+  local -A flechas=( [N]='↓' [S]='↑' [E]='←' [O]='→' [NE]='↙' [NO]='↘' [SE]='↖' [SO]='↗' [C]='·' )
+  # La primera vez que se llama se encargará también de bajar los feeds
+  refrescar force
+  while true; do
+    # A partir de aquí leemos de la tubería buscando órdenes
+    if read -r -t "$tiempo" -u 3 orden ; then
+      case "$orden" in
+         # Mediante un case "en cascada" cambiamos el valor de la opción y
+         # refrescamos el widget
+         l) (( op_l = ! op_l )) ;;&
+         t) (( op_t = ! op_t )) ;;&
+         s) (( op_s = ! op_s )) ;;&
+         u) (( op_u = ! op_u )) ;;&
+         v) (( op_v = ! op_v )) ;;&
+         r) (( op_r = ! op_r )) ;;&
+         l|t|s|u|v|r) refrescar force ;;
+         # Si cambiamos de localidad, hay que considerar que no podemos salir
+         # del límite. Si solo hay una localidad, no refrescamos.
+         # HECHO: Poner un límite de un cammbio cada segundo para no colgar el script
+         a) if (( l_scroll != EPOCHSECONDS && ${#codigos[@]} > 1 )) ; then
+              (( l_scroll=EPOCHSECONDS))
+              mostrar=$(( mostrar == 0 ? ${#codigos[@]} - 1 : mostrar - 1 ))
+              refrescar force
+            fi ;;
+         p) if (( l_scroll != EPOCHSECONDS && ${#codigos[@]} > 1 )) ; then
+              (( l_scroll=EPOCHSECONDS , mostrar = ( mostrar + 1 ) % ${#codigos[@]} ))
+              refrescar force
+            fi ;;
+         # Mostramos un qarma con la tabla detallada de previsiones.
+         d) calendario ;;
+         # Si alguien llega aquí será unicamente escribiendo en la tubería.
+         # Como está en XDG_RUNTIME_DIR, no puede ser otro usuario.
+         *) qarma --error --title="$com" --text="No se reconoce el comando $orden" & ;;
+      esac
+    else
+      (( tic++ ))
+      # No usamos force. Se reconfigurará si se descarga un feed nuevo.
+      # (debería cuando el widget no muestra varias opciones).
+      refrescar
+    fi
+  done
+}
+
+############ PRINCIPIO DE EJECUCIÓN ############################################
+
+declare -i op_l=0 op_t=0 op_s=0 op_u=0 op_v=0 op_r=0 op_c=0
+declare opcion comando
+
+while getopts ':ltsuvrhc:' opcion; do
+  if [[ $opcion == h ]] ; then uso 0
+  elif [[ $opcion == l ]] ; then (( op_l++ ))
+  elif [[ $opcion == t ]] ; then (( op_t++ ))
+  elif [[ $opcion == s ]] ; then (( op_s++ ))
+  elif [[ $opcion == u ]] ; then (( op_u++ ))
+  elif [[ $opcion == v ]] ; then (( op_v++ ))
+  elif [[ $opcion == r ]] ; then (( op_r++ ))
+  elif [[ $opcion == c ]] ; then
+    if [[ $OPTARG = [ltsuvrapd] ]] ; then
+      (( op_c++ )) ; comando=$OPTARG
+    else
+      uso 1 "$OPTARG no es un comando válido"
+    fi
+  elif [[ $opcion = '?' ]] ; then uso 1 "-$OPTARG no es un parámetro válido"
+  elif [[ $opcion = ':' ]] ; then uso 1 'No se le ha pasado un comando al parámetro -c'
+  else uso 1 "Error analizando opciones ($LINENO)"
+  fi
+done
+shift $(( OPTIND - 1 ))
+(( op_l > 1 || op_t > 1 || op_s > 1 || op_u > 1 || op_v > 1 || op_r > 1 || op_c > 1 )) && uso 1 'No se pueden repetir opciones'
+(( op_c && ( op_l + op_t + op_s + op_u + op_v + op_r ) )) && uso 1 'La opción -c debe ir sin más opciones ni argumentos, solo con el comando'
+(( op_c && $# )) && uso 1 'La opción -c no puede ir con argumentos, solo con el comando'
+(( !op_c && $# == 0 )) && uso 1 'Se debe proporcional al menos un código de localidad de AEMET'
+# La diferencia entre morir con un die y morir con un uso 1 es que con el die lo
+# has hecho bien y algo ha fallado: la red, la web de aemet... Un Uso es por
+# no haber invocado bien el script.
+# Las dependencias entran en la primera opción porque el administrador puede
+# haber desinstalado alguna dependencia.
+if ! comprueba_dependencias "${dependencias[@]}" ; then
+  imprime_dependencias "No se puede ejecutar $com. Resuelva dependencias:" "${dependencias[@]}" >&2;
+  die 'Problema dependencias'
+fi
+# Tras comprobar los casos de opciones contradictorias, o mandamos la orden o ejecutamos el widget
+(( op_c )) && if ! envia_orden "$pipe" "$comando"
+              then qarma --error --title="$com" --text="${ printf "$errores_qarma" "$comando" ; }" ; exit 1
+              else exit 0
+              fi
+
+# Si hemos llegado aquí, la única opción posible es que sea main
+# Comprobamos que no hayan codigos repetidos o que no sean cinco dígitos
+declare i j
+for i in "$@" ; do
+  [[ $i =~ ^[0-9]{5}$ ]] || uso 1 "El código de aemet $i no es válido"
+  for j in "${codigos[@]}" ; do
+    [[ $j == "$i" ]] && uso 1 "El código de AEMET $j está repetido"
+  done
+  codigos+=( "$i" )
+done
+unset i j
+
+# Lanzamos el main del widget
+main
